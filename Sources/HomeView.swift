@@ -1,4 +1,33 @@
 import SwiftUI
+import UIKit
+
+extension Notification.Name {
+  static let mobileForgeShake = Notification.Name("mobileForgeShake")
+}
+
+extension UIWindow {
+  open override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+    super.motionEnded(motion, with: event)
+    if motion == .motionShake {
+      NotificationCenter.default.post(name: .mobileForgeShake, object: nil)
+    }
+  }
+}
+
+private struct ShakeDetectorModifier: ViewModifier {
+  let action: () -> Void
+  func body(content: Content) -> some View {
+    content.onReceive(NotificationCenter.default.publisher(for: .mobileForgeShake)) { _ in
+      action()
+    }
+  }
+}
+
+private extension View {
+  func onShake(perform action: @escaping () -> Void) -> some View {
+    modifier(ShakeDetectorModifier(action: action))
+  }
+}
 
 struct HomeView: View {
   @State private var urlText: String = UserDefaults.standard.string(forKey: "mobileforge.go.lastUrl") ?? "http://192.168.1.12:4188/"
@@ -163,6 +192,7 @@ struct LiveSessionView: View {
   @State private var currentVersion: Int = 0
   @State private var loadError: String? = nil
   @State private var showDevMenu = false
+  @AppStorage("mobileforge.go.showBolt") private var showBoltButton: Bool = true
 
   var body: some View {
     ZStack(alignment: .topTrailing) {
@@ -203,27 +233,45 @@ struct LiveSessionView: View {
         }
       }
 
-      Button {
-        showDevMenu = true
-      } label: {
-        Text("ϟ")
-          .font(.system(size: 16, weight: .bold))
-          .frame(width: 36, height: 36)
-          .background(.ultraThinMaterial)
-          .foregroundStyle(Color(hex: "#b9f66b"))
-          .clipShape(Circle())
-          .shadow(radius: 4)
+      if showBoltButton {
+        Button {
+          showDevMenu = true
+        } label: {
+          Text("ϟ")
+            .font(.system(size: 16, weight: .bold))
+            .frame(width: 36, height: 36)
+            .background(.ultraThinMaterial)
+            .foregroundStyle(Color(hex: "#b9f66b"))
+            .clipShape(Circle())
+            .shadow(radius: 4)
+        }
+        .padding(.top, 10)
+        .padding(.trailing, 14)
+        .transition(.scale.combined(with: .opacity))
       }
-      .padding(.top, 10)
-      .padding(.trailing, 14)
+    }
+    .onShake {
+      UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+      withAnimation { showBoltButton = true }
+      showDevMenu = true
     }
     .confirmationDialog("MobileForge Go", isPresented: $showDevMenu) {
       Button("Reload from Studio") { Task { await fetchApp(preserve: true) } }
       Button("Reset App State") { engine?.reset() }
+      if showBoltButton {
+        Button("Hide ϟ Button (Shake to show)") {
+          withAnimation { showBoltButton = false }
+          engine?.showToast("Hidden — shake iPhone to bring ϟ back")
+        }
+      } else {
+        Button("Show ϟ Button") {
+          withAnimation { showBoltButton = true }
+        }
+      }
       Button("Disconnect", role: .destructive, action: onDisconnect)
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("\(engine?.payload.name ?? "Connecting") · v\(currentVersion)")
+      Text("\(engine?.payload.name ?? "Connecting") · v\(currentVersion) · Shake iPhone anytime")
     }
     .task {
       await fetchApp(preserve: false)
