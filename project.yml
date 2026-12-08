@@ -1,0 +1,34 @@
+name: MobileForgeGo
+options:
+  bundleIdPrefix: com.mobileforge
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  MobileForgeGo:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - Assets.xcassets
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: MobileForge Go
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        NSCameraUsageDescription: MobileForge Go uses the camera to scan QR codes from MobileForge Studio.
+        NSLocalNetworkUsageDescription: MobileForge Go connects to MobileForge Studio on your local Wi-Fi network for live preview and hot reload.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mobileforge.go
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.9"
+        CODE_SIGN_STYLE: Automatic
