@@ -217,6 +217,53 @@ final class ForgeEngine: ObservableObject {
       return .number(first.numberValue)
     case "text":
       return .string(args.first?.stringValue ?? "")
+    case "isEmpty":
+      guard let first = args.first else { return .bool(true) }
+      switch first {
+      case .null: return .bool(true)
+      case .string(let s): return .bool(s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      case .array(let a): return .bool(a.isEmpty)
+      case .object(let o): return .bool(o.isEmpty)
+      default: return .bool(false)
+      }
+    case "abs": return .number(abs(args.first?.numberValue ?? 0))
+    case "floor": return .number(floor(args.first?.numberValue ?? 0))
+    case "ceil": return .number(ceil(args.first?.numberValue ?? 0))
+    case "replace":
+      guard args.count == 3 else { return .string("") }
+      return .string(args[0].stringValue.replacingOccurrences(of: args[1].stringValue, with: args[2].stringValue))
+    case "startsWith":
+      guard args.count == 2 else { return .bool(false) }
+      return .bool(args[0].stringValue.hasPrefix(args[1].stringValue))
+    case "endsWith":
+      guard args.count == 2 else { return .bool(false) }
+      return .bool(args[0].stringValue.hasSuffix(args[1].stringValue))
+    case "first":
+      if case .array(let a) = args.first { return a.first ?? .null }
+      return .null
+    case "last":
+      if case .array(let a) = args.first { return a.last ?? .null }
+      return .null
+    case "today":
+      let f = ISO8601DateFormatter(); f.formatOptions = [.withFullDate]
+      return .string(f.string(from: Date()))
+    case "sumBy":
+      guard case .array(let a) = args.first else { return .number(0) }
+      let field = args.count > 1 ? args[1].stringValue : nil
+      let total = a.reduce(0.0) { acc, item in
+        if let field, case .object(let obj) = item { return acc + (obj[field]?.numberValue ?? 0) }
+        return acc + item.numberValue
+      }
+      return .number(total)
+    case "searchBy":
+      guard args.count == 3, case .array(let a) = args[0] else { return .array([]) }
+      let field = args[1].stringValue
+      let q = args[2].stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if q.isEmpty { return .array(a) }
+      return .array(a.filter { item in
+        if case .object(let obj) = item { return (obj[field]?.stringValue ?? "").lowercased().contains(q) }
+        return item.stringValue.lowercased().contains(q)
+      })
     default:
       throw ForgeRuntimeError(message: "Unknown function \"\(name)\".")
     }
@@ -281,6 +328,10 @@ final class ForgeEngine: ObservableObject {
   // MARK: - Transactional Action Execution
 
   func runActions(_ actions: [ForgeAction], locals: [String: ForgeValue]) {
+    if containsAsync(actions) {
+      Task { await runActionsAsync(actions, locals: locals) }
+      return
+    }
     var draftState = state
     var effects: [(String, String)] = []
     var steps = 0
@@ -380,6 +431,111 @@ final class ForgeEngine: ObservableObject {
     }
   }
 
+  private func containsAsync(_ block: [ForgeAction], seen: Set<String> = []) -> Bool {
+    for a in block {
+      if a.kind == "fetch" { return true }
+      if a.kind == "if", containsAsync(a.children ?? [], seen: seen) || containsAsync(a.otherwise ?? [], seen: seen) { return true }
+      if a.kind == "try", containsAsync(a.tryBody ?? [], seen: seen) || containsAsync(a.catchBody ?? [], seen: seen) { return true }
+      if a.kind == "callAction", let name = a.name, !seen.contains(name), let def = payload.ast.actions?[name] {
+        var next = seen; next.insert(name)
+        if containsAsync(def.actions, seen: next) { return true }
+      }
+    }
+    return false
+  }
+
+  func runActionsAsync(_ actions: [ForgeAction], locals: [String: ForgeValue]) async {
+    var steps = 0
+    func execAsync(_ block: [ForgeAction], scope: [String: ForgeValue], callDepth: Int) async throws {
+      if callDepth > 30 { throw ForgeRuntimeError(message: "Named actions exceeded call limit.") }
+      for action in block {
+        steps += 1
+        if steps > 5000 { throw ForgeRuntimeError(message: "Action exceeded step limit.") }
+        switch action.kind {
+        case "assign":
+          guard let name = action.name, state[name] != nil else { throw ForgeRuntimeError(message: "Unknown state \"\(action.name ?? "")\".") }
+          let v = try evaluate(action.value, locals: scope)
+          switch action.op {
+          case "=": state[name] = v
+          case "+=": state[name] = .number((state[name]?.numberValue ?? 0) + v.numberValue)
+          case "-=": state[name] = .number((state[name]?.numberValue ?? 0) - v.numberValue)
+          default: break
+          }
+          savePersisted()
+        case "if":
+          let cond = try evaluate(action.condition, locals: scope)
+          try await execAsync(cond.isTruthy ? (action.children ?? []) : (action.otherwise ?? []), scope: scope, callDepth: callDepth)
+        case "try":
+          do {
+            try await execAsync(action.tryBody ?? [], scope: scope, callDepth: callDepth)
+          } catch {
+            var catchScope = scope
+            catchScope[action.catchVar ?? "error"] = .object(["message": .string(error.localizedDescription), "status": .number(0)])
+            try await execAsync(action.catchBody ?? [], scope: catchScope, callDepth: callDepth)
+          }
+        case "fetch":
+          guard let args = action.args, args.count >= 6, let target = args[5].name else {
+            throw ForgeRuntimeError(message: "Invalid fetch action.")
+          }
+          let method = try evaluate(args[0], locals: scope).stringValue.uppercased()
+          let rawUrl = interpolate(try evaluate(args[1], locals: scope).stringValue, locals: scope)
+          let bodyVal = try evaluate(args[2], locals: scope)
+          let headersVal = try evaluate(args[3], locals: scope)
+          let timeoutMs = max(1000, try evaluate(args[4], locals: scope).numberValue)
+          guard let url = URL(string: rawUrl), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            throw ForgeRuntimeError(message: "Invalid URL \"\(rawUrl)\".")
+          }
+          var req = URLRequest(url: url)
+          req.httpMethod = method.isEmpty ? "GET" : method
+          req.timeoutInterval = timeoutMs / 1000.0
+          if case .object(let hObj) = headersVal {
+            for (k, v) in hObj { req.setValue(v.stringValue, forHTTPHeaderField: k) }
+          }
+          if bodyVal != .null {
+            req.httpBody = try? JSONEncoder().encode(bodyVal)
+            if req.value(forHTTPHeaderField: "Content-Type") == nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+          }
+          let (data, response) = try await SparkSafeSession.shared.perform(request: req)
+          if data.count > 5 * 1024 * 1024 {
+            throw ForgeRuntimeError(message: "Response exceeded 5 MB safety limit.")
+          }
+          if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw ForgeRuntimeError(message: "HTTP \(http.statusCode)")
+          }
+          if let decoded = try? JSONDecoder().decode(ForgeValue.self, from: data) {
+            state[target] = decoded
+          } else {
+            state[target] = .string(String(data: data, encoding: .utf8) ?? "")
+          }
+          savePersisted()
+        case "go":
+          let target = try evaluate(action.args?.first, locals: scope).stringValue
+          guard payload.ast.screens.contains(where: { $0.name == target }) else { throw ForgeRuntimeError(message: "Screen \"\(target)\" does not exist.") }
+          history.append(currentScreen); currentScreen = target
+        case "back":
+          if let prev = history.popLast() { currentScreen = prev }
+        case "notify":
+          let msg = try evaluate(action.args?.first, locals: scope).stringValue
+          showToast(interpolate(msg, locals: scope))
+        case "callAction":
+          guard let name = action.name, let def = payload.ast.actions?[name] else { throw ForgeRuntimeError(message: "Unknown action \"\(action.name ?? "")\".") }
+          let evalArgs = try (action.args ?? []).map { try evaluate($0, locals: scope) }
+          var nextScope = scope
+          for (idx, param) in def.params.enumerated() where idx < evalArgs.count { nextScope[param] = evalArgs[idx] }
+          try await execAsync(def.actions, scope: nextScope, callDepth: callDepth + 1)
+        default:
+          break
+        }
+      }
+    }
+    do {
+      try await execAsync(actions, scope: locals, callDepth: 0)
+      self.runtimeError = nil
+    } catch {
+      self.runtimeError = error.localizedDescription
+    }
+  }
+
   func setStateValue(_ key: String, _ value: ForgeValue) {
     state[key] = value
     savePersisted()
@@ -394,6 +550,32 @@ final class ForgeEngine: ObservableObject {
         withAnimation { self.toastMessage = nil }
       }
     }
+  }
+}
+
+private final class SparkSafeSession: NSObject, URLSessionTaskDelegate {
+  static let shared = SparkSafeSession()
+  private let sensitiveHeaders: Set<String> = ["authorization", "cookie", "proxy-authorization", "x-api-key"]
+
+  func perform(request: URLRequest) async throws -> (Data, URLResponse) {
+    let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+    defer { session.finishTasksAndInvalidate() }
+    return try await session.data(for: request)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+    guard let nextUrl = request.url, ["http", "https"].contains(nextUrl.scheme?.lowercased() ?? "") else {
+      completionHandler(nil); return
+    }
+    var cleanReq = request
+    if let orig = task.originalRequest?.url, orig.host != nextUrl.host || orig.scheme != nextUrl.scheme || orig.port != nextUrl.port {
+      if let fields = cleanReq.allHTTPHeaderFields {
+        for key in fields.keys where sensitiveHeaders.contains(key.lowercased()) {
+          cleanReq.setValue(nil, forHTTPHeaderField: key)
+        }
+      }
+    }
+    completionHandler(cleanReq)
   }
 }
 

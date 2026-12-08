@@ -167,6 +167,9 @@ final class ForgeAction: Decodable {
   let condition: ForgeExpr?
   let children: [ForgeAction]?
   let otherwise: [ForgeAction]?
+  let tryBody: [ForgeAction]?
+  let catchVar: String?
+  let catchBody: [ForgeAction]?
   let args: [ForgeExpr]?
 }
 
